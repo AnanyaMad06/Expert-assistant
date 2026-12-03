@@ -6,11 +6,17 @@ on `TextGenerationService.generate_text` and `TextGenerationResult`.
 import logging
 import re
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 from app.core.config import Settings
 from app.services.gemini.client import GeminiClientProvider
-from app.services.gemini.errors import GeminiInvalidInputError, GeminiResponseError
+from app.services.gemini.errors import (
+    GeminiInvalidInputError,
+    GeminiResponseError,
+    GeminiServerError,
+    classify_exception,
+)
 from app.services.gemini.retry import call_with_retry, log_event
 
 # Guards against runaway input. The provider remains the source of truth for limits.
@@ -71,6 +77,10 @@ class TextGenerationService:
     def __init__(self, provider: GeminiClientProvider, settings: Settings) -> None:
         self._provider = provider
         self._settings = settings
+        # Some projects/regions cannot reach the newer Interactions endpoint. If it
+        # returns a server error once, use the widely available generateContent API
+        # for the rest of this process instead.
+        self._use_generate_content = False
 
     async def generate_text(
         self,
@@ -112,10 +122,75 @@ class TextGenerationService:
 
         async def _call():
             client = self._provider.get_client()
-            return await client.aio.interactions.create(**request)
+            if self._use_generate_content:
+                return await self._generate_via_content(
+                    client, model_name, prompt, system_instruction, generation_config
+                )
+            try:
+                return await client.aio.interactions.create(**request)
+            except Exception as exc:
+                error = classify_exception(exc)
+                models_api = getattr(getattr(client, "aio", None), "models", None)
+                has_generate_content = models_api is not None and hasattr(
+                    models_api, "generate_content"
+                )
+                if (
+                    has_generate_content
+                    and isinstance(error, GeminiServerError)
+                    and error.provider_status is not None
+                    and error.provider_status >= 500
+                ):
+                    log_event(
+                        settings, logging.WARNING, "interactions_fallback",
+                        operation="generate_text", model=model_name,
+                        provider_status=error.provider_status,
+                    )
+                    self._use_generate_content = True
+                    return await self._generate_via_content(
+                        client, model_name, prompt, system_instruction, generation_config
+                    )
+                raise error
 
         interaction = await call_with_retry("generate_text", model_name, settings, _call)
         return self._to_result(interaction, model_name)
+
+    async def _generate_via_content(
+        self,
+        client: Any,
+        model_name: str,
+        prompt: str,
+        system_instruction: str | None,
+        generation_config: dict[str, Any],
+    ) -> Any:
+        """Fallback using the stable generateContent API (same public result shape)."""
+        from google.genai import types
+
+        config_kwargs = dict(generation_config)
+        if system_instruction:
+            config_kwargs["system_instruction"] = system_instruction
+        response = await client.aio.models.generate_content(
+            model=model_name,
+            contents=prompt,
+            config=types.GenerateContentConfig(**config_kwargs),
+        )
+        text = getattr(response, "text", None)
+        if not isinstance(text, str) or not text.strip():
+            raise GeminiResponseError(detail="empty_text")
+        usage = getattr(response, "usage_metadata", None)
+        wrapped_usage = None
+        if usage is not None:
+            wrapped_usage = SimpleNamespace(
+                total_input_tokens=_optional_int(getattr(usage, "prompt_token_count", None)),
+                total_output_tokens=_optional_int(getattr(usage, "candidates_token_count", None)),
+                total_thought_tokens=_optional_int(getattr(usage, "thoughts_token_count", None)),
+                total_tokens=_optional_int(getattr(usage, "total_token_count", None)),
+            )
+        return SimpleNamespace(
+            status="completed",
+            output_text=text,
+            usage=wrapped_usage,
+            id=None,
+        )
 
     def _validate(self, prompt, system_instruction, temperature, max_output_tokens, model) -> None:
         if not isinstance(prompt, str) or not prompt.strip():
