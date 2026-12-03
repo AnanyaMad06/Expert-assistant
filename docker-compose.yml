@@ -23,7 +23,8 @@ services:
       dockerfile: Dockerfile
       args:
         # NEXT_PUBLIC_* is baked into the browser bundle at build time.
-        NEXT_PUBLIC_API_URL: http://localhost:8000
+        # Override from the shell, e.g. NEXT_PUBLIC_API_URL=https://8000-xxx.cloudshell.dev
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
     ports:
       - "3000:3000"
     depends_on:
